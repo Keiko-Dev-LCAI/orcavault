@@ -1,6 +1,6 @@
 {
-  "name": "Audio & Visual Archives",
-  "short_name": "AV Archives",
+  "name": "OrcaVault",
+  "short_name": "OrcaVault",
   "description": "Your Personal Time Capsule on the Lightchain Blockchain",
   "start_url": "/",
   "display": "standalone",
