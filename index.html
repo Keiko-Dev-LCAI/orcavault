@@ -992,7 +992,7 @@ body.mod-menu-open .memory-card:hover,body.mod-menu-open .vault-card:hover{trans
     <!-- 🔓 Unlock relay (shown when wallet connected but not yet a relay member) -->
     <div id="relay-unlock-section" style="display:none;margin-top:8px;background:rgba(232,184,75,0.06);border:1.5px solid rgba(232,184,75,0.25);border-radius:14px;padding:18px 20px">
       <div style="font-size:19px;font-weight:700;color:var(--gold);margin-bottom:6px">⚡ One payment. Upload forever.</div>
-      <div style="font-size:17px;color:var(--text);margin-bottom:8px">Pay <strong><span id="relay-fee-display">2</span> LCAI once</strong> — then every upload is one click. Not a charge per file.</div>
+      <div style="font-size:17px;color:var(--text);margin-bottom:8px">Pay <strong><span id="relay-fee-display">…</span> LCAI once</strong> — then every upload is one click. Not a charge per file.</div>
       <div id="relay-unlock-inline-hint" style="font-size:15px;color:var(--muted);margin-bottom:12px;line-height:1.5"></div>
       <button class="btn btn-gold" onclick="showRelayUnlockModal()" style="font-size:17px;padding:11px 22px">⚡ Unlock One-Click Uploads</button>
     </div>
@@ -1102,9 +1102,9 @@ body.mod-menu-open .memory-card:hover,body.mod-menu-open .vault-card:hover{trans
   <div class="modal-box" style="max-width:560px">
     <div style="font-size:48px;margin-bottom:12px;text-align:center">⚡</div>
     <div class="modal-title">Unlock One-Click Uploads</div>
-    <div class="modal-sub"><strong>One payment. Upload forever.</strong> Pay a one-time <span id="relay-unlock-fee-display">2</span> LCAI and every future upload is one click — no wallet confirmations on any file, ever again.</div>
+    <div class="modal-sub"><strong>One payment. Upload forever.</strong> Pay a one-time <span id="relay-unlock-fee-display">…</span> LCAI and every future upload is one click — no wallet confirmations on any file, ever again.</div>
     <div id="relay-unlock-hint" style="font-size:16px;color:var(--muted);margin:8px 0 16px;line-height:1.6"></div>
-    <button class="btn btn-gold" id="btn-relay-pay" onclick="payRelayUnlock()" style="width:100%;justify-content:center;min-height:58px;font-size:20px;margin-bottom:10px">⚡ Pay <span id="relay-pay-fee-label">2</span> LCAI to Unlock</button>
+    <button class="btn btn-gold" id="btn-relay-pay" onclick="payRelayUnlock()" disabled style="width:100%;justify-content:center;min-height:58px;font-size:20px;margin-bottom:10px">⚡ Pay <span id="relay-pay-fee-label">…</span> LCAI to Unlock</button>
     <button class="btn btn-outline" id="btn-relay-pay-keiko" onclick="payRelayUnlockKeiko()" style="width:100%;justify-content:center;min-height:48px;font-size:16px;margin-bottom:14px;display:none;border-color:var(--gold);color:var(--gold)">💜 Pay with KEIKO (save ~20%) — <span id="relay-keiko-amount-label">200</span> KEIKO</button>
     <details id="relay-advanced-pay" style="margin-top:4px;margin-bottom:14px;background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:12px;padding:10px 16px">
       <summary style="cursor:pointer;font-weight:700;color:var(--muted);font-size:15px">⚙️ Advanced — pay with Ethereum</summary>
@@ -1123,7 +1123,7 @@ body.mod-menu-open .memory-card:hover,body.mod-menu-open .vault-card:hover{trans
     <details style="margin-top:18px;background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:12px;padding:12px 16px">
       <summary style="cursor:pointer;font-weight:700;color:var(--muted);font-size:16px">Paid another way? Paste your transaction hash</summary>
       <div style="margin-top:14px">
-        <div style="color:var(--muted);font-size:15px;margin-bottom:8px">Send <strong><span id="relay-unlock-fee-manual">2</span> LCAI</strong> to:</div>
+        <div style="color:var(--muted);font-size:15px;margin-bottom:8px">Send <strong><span id="relay-unlock-fee-manual">…</span> LCAI</strong> to:</div>
         <div id="relay-unlock-wallet-addr" style="font-family:monospace;font-size:14px;word-break:break-all;color:var(--gold);background:rgba(0,0,0,0.2);padding:10px;border-radius:8px;user-select:all">loading...</div>
         <button class="btn btn-sm btn-outline" onclick="navigator.clipboard.writeText(document.getElementById('relay-unlock-wallet-addr').textContent).then(()=>showToast('Address copied!'))" style="margin-top:8px;font-size:14px">📋 Copy Address</button>
         <input class="form-input" id="relay-payment-txhash" placeholder="Paste transaction hash: 0x..." style="margin:14px 0 12px;font-size:15px;font-family:monospace">
@@ -3220,7 +3220,8 @@ async function payRelayUnlockEth() {
     if (!relayWalletAddr) { showToast('Relay address not loaded — try again in a moment', true); return; }
     if (!window.EthPay)   { showToast('Payment module not loaded — refresh and retry', true); return; }
 
-    const feeLcai = relayFee || 2;
+    if (!(relayFee > 0)) { showToast('The unlock fee is still loading. Pay stays off until it loads.', true); return; }
+    const feeLcai = relayFee;
 
     const q = document.getElementById('eth-quote');
     if (q) { q.style.display='block'; q.textContent='Getting a price…'; }
@@ -3263,7 +3264,8 @@ async function payRelayUnlock() {
     if (!relayWalletAddr) { showToast('Relay address not loaded — try again in a moment', true); return; }
     if (!provider) { showToast('Wallet provider missing — reconnect', true); return; }
 
-    const fee = relayFee || 2;
+    if (!(relayFee > 0)) { showToast('The unlock fee is still loading. Pay stays off until it loads.', true); return; }
+    const fee = relayFee;
     const bal = await provider.getBalance(wallet);
     if (bal < ethers.parseEther(String(fee))) {
       showToast(`You need at least ${fee} LCAI to unlock. Add LCAI to your wallet, then try again.`, true);
@@ -4406,7 +4408,8 @@ function resumeUploadIfPending() {
 }
 
 function showRelayUnlockModal() {
-  const fee = relayFee || 2;
+  const feeReady = relayFee > 0;
+  const fee = feeReady ? relayFee : '…';
   const walletEl = document.getElementById('relay-unlock-wallet-addr');
   const feeEl    = document.getElementById('relay-unlock-fee-display');
   const feeMan   = document.getElementById('relay-unlock-fee-manual');
@@ -4425,7 +4428,12 @@ function showRelayUnlockModal() {
     keikoBtn.style.display = showKeiko ? '' : 'none';
     if (keikoAmt && relayKeikoCfg) keikoAmt.textContent = relayKeikoCfg.amount;
   }
-  if (!wallet) {
+  if (!feeReady) {
+    if (hint) hint.textContent = 'The unlock fee is still loading. Pay stays off until it loads.';
+    if (payBtn) { payBtn.disabled = true; payBtn.textContent = 'Loading the fee…'; }
+    if (keikoBtn) keikoBtn.disabled = true;
+    if (ethBtn) ethBtn.disabled = true;
+  } else if (!wallet) {
     if (hint) hint.textContent = 'Connect your wallet first, then you can pay in one tap.';
     if (payBtn) { payBtn.disabled = true; payBtn.textContent = '🔌 Connect wallet to pay'; payBtn.onclick = () => { document.getElementById('modal-relay-unlock').classList.add('hidden'); connectWallet(); }; }
     if (keikoBtn) keikoBtn.disabled = true;
