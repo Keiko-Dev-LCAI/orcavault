@@ -108,6 +108,9 @@ KEIKO_PRICE          = float(os.environ.get("KEIKO_PRICE", "200"))  # ~20% under
 _keiko_used = keiko_pay.UsedTxStore(
     os.environ.get("KEIKO_USED_TX_FILE", "/data/keiko_used_tx.json")
 )
+_lcai_unlock_used = keiko_pay.UsedTxStore(
+    os.environ.get("LCAI_UNLOCK_USED_TX_FILE", "/data/lcai_unlock_used.json")
+)
 # ── ETH → LCAI-ERC20 Uniswap + official Hyperlane warp (native LCAI to relay) ─
 ETH_RPC_URL     = os.environ.get("ETH_RPC_URL", "https://ethereum.publicnode.com").strip()
 LCAI_WARP_ROUTE = os.environ.get("LCAI_WARP_ROUTE", "0x01f80bb8e78e79881E8Ec7832fB6C2c59f64e353").strip()
@@ -1674,6 +1677,10 @@ def lighttube_upload_init():
         except Exception as e:
             return jsonify({'error': f'Signature error: {e}'}), 401
 
+        # Busy before the fee, so a full relay does not record the payment.
+        if _relay_blockchain_busy():
+            return _relay_busy_error()
+
         # ── Fee verification (normal uploads only; repairs stay free) ──
         payment_tx = _field('paymentTxHash')
         fee_err = _verify_native_lcai_fee(
@@ -1681,10 +1688,6 @@ def lighttube_upload_init():
             _load_ltube_used_tx, _save_ltube_used_tx)
         if fee_err:
             return fee_err
-
-        # One relay-wallet upload at a time — prevents nonce collisions when multiple users upload
-        if _relay_blockchain_busy():
-            return _relay_busy_error()
 
     file_size = int(form.get('fileSize', data.get('fileSize', 0)) or 0)
     piece_size = int(form.get('pieceSize', data.get('pieceSize', 0)) or 0)
@@ -3054,17 +3057,31 @@ def register_payment():
     elif tx['from'].lower() != wallet_address.lower():
         lcai_err = 'Transaction was not sent from your wallet address'
     elif tx.get('to') and tx['to'].lower() == relay.address.lower():
-        # This is a native transfer aimed at the relay wallet — apply the LCAI paywall.
+        # Native transfer to the relay wallet. Grant only after a successful receipt.
         relay_balance = float(w3.from_wei(w3.eth.get_balance(relay.address), 'ether'))
         fee = current_fee_lcai(relay_balance)
         if fee is None:
             return jsonify({'error': 'New registrations temporarily paused — relay wallet is being refilled. Try again soon.'}), 503
         fee_wei = Web3.to_wei(fee, 'ether')
-        if tx['value'] >= fee_wei:
-            lcai_ok = True
-        else:
+        if tx['value'] < fee_wei:
             paid_lcai = float(w3.from_wei(tx['value'], 'ether'))
             lcai_err = f"Payment too small: sent {paid_lcai:.4f} LCAI, required {fee} LCAI"
+        elif _lcai_unlock_used.seen(tx_hash):
+            lcai_err = 'This payment has already been used'
+        else:
+            try:
+                receipt = w3.eth.get_transaction_receipt(tx_hash)
+            except Exception:
+                receipt = None
+            status = receipt.get('status') if receipt else None
+            if receipt is None:
+                lcai_err = 'Transaction not yet mined — wait a moment and try again'
+            elif status in (0, '0x0'):
+                lcai_err = 'Transaction failed on chain'
+            elif status in (1, '0x1'):
+                lcai_ok = True
+            else:
+                lcai_err = 'Transaction is not confirmed yet'
     # else: not a native-to-relay tx — could be a USDC token transfer; fall through.
 
     # ── Path 2: bridged-USDC (synthetic ERC-20) payment — alternative rail ──
@@ -3093,7 +3110,9 @@ def register_payment():
         msg = lcai_err or usdc_err or keiko_err or 'Payment could not be verified'
         return jsonify({'error': msg}), 400
 
-    # All good — register the wallet
+    # All good — record the native payment, then register the wallet.
+    if lcai_ok:
+        _lcai_unlock_used.add(tx_hash)
     paid = load_paid_wallets()
     paid.add(wallet_address.lower())
     save_paid_wallets(paid)
@@ -5208,6 +5227,7 @@ def lighttunes_fee():
         'fee_lcai':   fee_lcai,
         'lcai_price': price,
         'fee_wallet': LIGHTTUNES_FEE_WALLET,
+        'busy':       _relay_blockchain_busy(),
     })
 
 @app.route('/api/lighttube/fee', methods=['GET'])
@@ -5223,6 +5243,7 @@ def lighttube_fee():
         'fee_lcai':   fee_lcai,
         'lcai_price': price,
         'fee_wallet': LIGHTTUBE_FEE_WALLET,
+        'busy':       _relay_blockchain_busy(),
     })
 
 @app.route('/api/orcamint/fee', methods=['GET'])
@@ -5301,6 +5322,7 @@ def lighttunes_upload():
 
     # ── Fee verification (skip when promo fee is 0, and for owner wallets) ──
     # Oct 1 revert: set Railway LIGHTTUNES_FEE_USD back to 0.50 (this skip stays valid).
+    record_fee = False
     if LIGHTTUNES_FEE_USD <= 0:
         payment_tx = ''  # free upload — do not require a fee tx
     elif user_wallet.lower() not in OWNER_WALLETS:
@@ -5331,10 +5353,7 @@ def lighttunes_upload():
             paid = float(w3.from_wei(tx['value'], 'ether'))
             needed = round(LIGHTTUNES_FEE_USD / price, 2)
             return jsonify({'error': f'Payment too small: sent {paid:.4f} LCAI, required ~{needed} LCAI'}), 400
-
-        # Mark tx as used
-        used.add(payment_tx.lower())
-        _save_used_tx(used)
+        record_fee = True
 
     # Read audio file
     audio_file = request.files.get('audio')
@@ -5348,6 +5367,13 @@ def lighttunes_upload():
 
     if _relay_blockchain_busy():
         return _relay_busy_error()
+
+    if record_fee:
+        used = _load_used_tx()
+        if payment_tx.lower() in used:
+            return jsonify({'error': 'This payment transaction has already been used'}), 400
+        used.add(payment_tx.lower())
+        _save_used_tx(used)
 
     job_id = str(uuid.uuid4())[:8]
     lt_song_jobs[job_id] = {'status': 'queued', 'progress': 0, 'total': 0, 'songId': None, 'error': None}
