@@ -179,6 +179,30 @@ class OwnerRoutesTest(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertIsNone(self._visibility())
 
+    def test_old_numbers_are_refused_with_or_without_an_archive(self):
+        calls_before = len(self.chain.calls)
+        for account, archive in ((self.owner, '1'), (self.other, '2')):
+            message = 'Delete memory 0 from OrcaVault'
+            response = self._post(
+                '/api/orcavault/creator-delete', account, message,
+                memoryId='0', vaultId=archive)
+            self.assertEqual(response.status_code, 403)
+            response = self._post(
+                '/api/orcavault/creator-delete', account, message, memoryId='0')
+            self.assertEqual(response.status_code, 403)
+            message = 'Set OrcaVault memory 0 visibility to private'
+            response = self._post(
+                '/api/orcavault/set-visibility', account, message,
+                memoryIdx='0', visibility='private', vaultId=archive)
+            self.assertEqual(response.status_code, 403)
+            response = self._post(
+                '/api/orcavault/set-visibility', account, message,
+                memoryIdx='0', visibility='private')
+            self.assertEqual(response.status_code, 403)
+        self.assertEqual(len(self.chain.calls), calls_before)
+        self.assertIsNone(self._hidden())
+        self.assertIsNone(self._visibility())
+
     def test_signed_text_must_name_this_memory_and_this_value(self):
         message = 'Delete memory 300007 from OrcaVault'
         response = self._post(

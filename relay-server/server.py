@@ -4614,12 +4614,12 @@ def _guard_orcavault_owner_action(body, wallet, signature, message, memory_value
         match = _VISIBILITY_MESSAGE.fullmatch(text)
         if not match or int(match.group(1)) != number or match.group(2) != visibility:
             return jsonify({'error': 'Signed text does not match this visibility change'}), 403
+    # Numbers below 200000 are only unique inside one archive. The saved
+    # lists still store the number alone, so an archive id in the request
+    # is not enough. Row 2 puts the archive into the signed text and the lists.
     if number < 200000:
-        vault_id = _whole_memory_number(body.get('vaultId'))
-        if vault_id is None:
-            return jsonify({'error': 'Unknown memory'}), 403
-    else:
-        vault_id = 0
+        return jsonify({'error': 'Unknown memory'}), 403
+    vault_id = 0
     try:
         owns = _verify_orcavault_memory_owner(vault_id, number, wallet)
     except _ChainUnread:
