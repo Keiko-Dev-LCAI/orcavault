@@ -34,7 +34,7 @@ Optional:
   PAID_WALLETS_FILE        = path to persistent JSON file (default: /data/paid_wallets.json)
 """
 
-import os, json, time, uuid, base64, threading, urllib.request, urllib.parse, concurrent.futures, queue, secrets, tempfile, shutil, subprocess
+import os, json, re, time, uuid, base64, threading, urllib.request, urllib.parse, concurrent.futures, queue, secrets, tempfile, shutil, subprocess
 from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS
 from web3 import Web3
@@ -2492,8 +2492,24 @@ def save_ov_thumbnail_github(filename, data_b64):
         return f"https://raw.githubusercontent.com/{ORCAVAULT_GITHUB_REPO}/{ORCAVAULT_GITHUB_BRANCH}/thumbs/{filename}"
 
 
+class _ChainUnread(Exception):
+    """The chain could not be read. Callers must change nothing."""
+
+
+def _read_owner_logs(event, **kwargs):
+    """Read one event log. A chain failure is not the same as 'no such memory'."""
+    try:
+        return event.get_logs(**kwargs)
+    except Exception as exc:
+        raise _ChainUnread() from exc
+
+
 def _verify_orcavault_memory_owner(vault_id, item_idx, wallet):
-    """Return True if wallet owns or created the memory."""
+    """Return True if wallet owns or created the memory.
+
+    Raise _ChainUnread when the chain cannot be read. Return False when the
+    memory is unknown or this wallet did not create it.
+    """
     wallet = (wallet or '').strip().lower()
     item_idx = int(item_idx)
     vault_id = int(vault_id)
@@ -2521,7 +2537,8 @@ def _verify_orcavault_memory_owner(vault_id, item_idx, wallet):
         if not addr:
             return False
         ct = w3_local.eth.contract(address=Web3.to_checksum_address(addr), abi=MEMORY_CREATED_ABI)
-        logs = ct.events.MemoryCreated().get_logs(fromBlock=0, argument_filters={'memoryId': memory_id})
+        logs = _read_owner_logs(
+            ct.events.MemoryCreated(), from_block=0, argument_filters={'memoryId': memory_id})
         if not logs:
             return False
         return logs[-1]['args']['owner'].lower() == wallet
@@ -2532,7 +2549,8 @@ def _verify_orcavault_memory_owner(vault_id, item_idx, wallet):
         if not addr:
             return False
         ct = w3_local.eth.contract(address=Web3.to_checksum_address(addr), abi=MEMORY_CREATED_ABI)
-        logs = ct.events.MemoryCreated().get_logs(fromBlock=0, argument_filters={'memoryId': memory_id})
+        logs = _read_owner_logs(
+            ct.events.MemoryCreated(), from_block=0, argument_filters={'memoryId': memory_id})
         if not logs:
             return False
         return logs[-1]['args']['owner'].lower() == wallet
@@ -2541,23 +2559,21 @@ def _verify_orcavault_memory_owner(vault_id, item_idx, wallet):
     for addr in (v1_addr, ORCAVAULT_V2_ADDRESS):
         if not addr:
             continue
-        try:
-            ct = w3_local.eth.contract(address=Web3.to_checksum_address(addr), abi=MEMORY_ADDED_ABI)
-            logs = ct.events.MemoryAdded().get_logs(
-                fromBlock=0,
-                argument_filters={'vaultId': vault_id, 'itemIndex': item_idx}
-            )
-            if logs and logs[-1]['args']['addedBy'].lower() == wallet:
-                return True
-        except Exception:
-            continue
+        ct = w3_local.eth.contract(address=Web3.to_checksum_address(addr), abi=MEMORY_ADDED_ABI)
+        logs = _read_owner_logs(
+            ct.events.MemoryAdded(),
+            from_block=0,
+            argument_filters={'vaultId': vault_id, 'itemIndex': item_idx},
+        )
+        if logs and logs[-1]['args']['addedBy'].lower() == wallet:
+            return True
     try:
         ct = w3_local.eth.contract(address=Web3.to_checksum_address(v1_addr), abi=VAULT_ABI)
         vm = ct.functions.vaults(vault_id).call()
-        if vm[5] and vm[0].lower() == wallet:
-            return True
-    except Exception:
-        pass
+    except Exception as exc:
+        raise _ChainUnread() from exc
+    if vm[5] and vm[0].lower() == wallet:
+        return True
     return False
 
 
@@ -2644,7 +2660,11 @@ def orcavault_set_thumbnail():
             return jsonify({'error': f'Signature error: {e}'}), 401
 
         for idx in idx_list:
-            if not _verify_orcavault_memory_owner(vault_id, idx, wallet):
+            try:
+                owns = _verify_orcavault_memory_owner(vault_id, idx, wallet)
+            except _ChainUnread:
+                return jsonify({'error': 'Chain cannot be read. Try again.'}), 503
+            if not owns:
                 return jsonify({'error': f'Not the memory creator or vault owner for item {idx}'}), 403
 
     try:
@@ -3293,7 +3313,11 @@ def orcavault_upload_init():
                     return jsonify({'error': 'Signature does not match wallet'}), 401
             except Exception as e:
                 return jsonify({'error': f'Signature error: {e}'}), 401
-            if not _verify_orcavault_memory_owner(0, 300000 + repair_memory_id, owner):
+            try:
+                owns = _verify_orcavault_memory_owner(0, 300000 + repair_memory_id, owner)
+            except _ChainUnread:
+                return jsonify({'error': 'Chain cannot be read. Try again.'}), 503
+            if not owns:
                 return jsonify({'error': 'Wallet is not the on-chain owner of this memory'}), 403
         if not total_pieces:
             return jsonify({'error': 'totalPieces required'}), 400
@@ -4550,64 +4574,108 @@ def orcavault_report():
     print(f"OrcaVault report: vault={vault_id} memory={memory_id} reason={reason} reporter={reporter}")
     return jsonify({'success': True})
 
+_DELETE_MESSAGE = re.compile(r'^Delete memory (\d+) from OrcaVault$')
+_VISIBILITY_MESSAGE = re.compile(r'^Set OrcaVault memory (\d+) visibility to (public|private)$')
+
+
+def _whole_memory_number(value):
+    """A memory number is digits only, with no extra characters and no leading zero."""
+    if isinstance(value, bool) or value is None:
+        return None
+    text = str(value).strip()
+    if not text.isdigit():
+        return None
+    number = int(text)
+    if str(number) != text:
+        return None
+    return number
+
+
+def _guard_orcavault_owner_action(body, wallet, signature, message, memory_value, visibility=None):
+    """Check the signed sentence and the chain owner before anything is saved.
+
+    Returns a Flask response when the change must not happen, or None.
+    """
+    number = _whole_memory_number(memory_value)
+    if number is None or not wallet or not signature or not message:
+        return jsonify({'error': 'Unknown memory'}), 403
+    try:
+        recovered = Account.recover_message(encode_defunct(text=message), signature=signature)
+    except Exception:
+        return jsonify({'error': 'Signature verification failed'}), 401
+    if recovered.lower() != wallet:
+        return jsonify({'error': 'Signature mismatch — could not verify wallet ownership'}), 401
+    text = message.strip()
+    if visibility is None:
+        match = _DELETE_MESSAGE.fullmatch(text)
+        if not match or int(match.group(1)) != number:
+            return jsonify({'error': 'Signed text does not match this delete'}), 403
+    else:
+        match = _VISIBILITY_MESSAGE.fullmatch(text)
+        if not match or int(match.group(1)) != number or match.group(2) != visibility:
+            return jsonify({'error': 'Signed text does not match this visibility change'}), 403
+    if number < 200000:
+        vault_id = _whole_memory_number(body.get('vaultId'))
+        if vault_id is None:
+            return jsonify({'error': 'Unknown memory'}), 403
+    else:
+        vault_id = 0
+    try:
+        owns = _verify_orcavault_memory_owner(vault_id, number, wallet)
+    except _ChainUnread:
+        return jsonify({'error': 'Chain cannot be read. Try again.'}), 503
+    if not owns:
+        return jsonify({'error': 'Not the memory owner'}), 403
+    return None
+
+
 @app.route('/api/orcavault/creator-delete', methods=['POST'])
 def orcavault_creator_delete():
-    """Creator self-delete — wallet must sign a message to prove ownership.
-    Body: { memoryId: "N", wallet: "0x...", signature: "0x...", message: "..." }"""
+    """Creator self-delete. The signer must own this memory, and the signed text must name it.
+    Body: { memoryId, wallet, signature, message, vaultId? }"""
     body = request.get_json()
     if not body:
         return jsonify({'error': 'No JSON body'}), 400
     memory_id = body.get('memoryId')
     wallet_addr = body.get('wallet', '').strip().lower()
-    signature   = body.get('signature', '')
-    message     = body.get('message', '')
+    signature = body.get('signature', '')
+    message = body.get('message', '')
     if not memory_id or not wallet_addr or not signature or not message:
         return jsonify({'error': 'memoryId, wallet, signature, and message are required'}), 400
-    # Verify signature — recover signer from the signed message
-    try:
-        msg_hash = encode_defunct(text=message)
-        recovered = Account.recover_message(msg_hash, signature=signature)
-        if recovered.lower() != wallet_addr:
-            return jsonify({'error': 'Signature mismatch — could not verify wallet ownership'}), 401
-    except Exception as e:
-        return jsonify({'error': f'Signature verification failed: {str(e)}'}), 401
-    # Add to hidden list
+    refused = _guard_orcavault_owner_action(body, wallet_addr, signature, message, memory_id)
+    if refused:
+        return refused
     hidden = load_orcavault_hidden()
-    hidden.add(str(memory_id))
+    hidden.add(str(_whole_memory_number(memory_id)))
     save_orcavault_hidden(hidden)
     return jsonify({'success': True})
 
 @app.route('/api/orcavault/set-visibility', methods=['POST'])
 def orcavault_set_visibility():
-    """Owner sets public/private visibility for their own memory.
-    Body: { memoryIdx: "N", wallet: "0x...", signature: "0x...", message: "...", visibility: "public"|"private" }
-    Security: wallet signature is verified — only the signing wallet can set its own memories."""
+    """Owner sets public or private for their own memory.
+    Body: { memoryIdx, wallet, signature, message, visibility, vaultId? }"""
     body = request.get_json()
     if not body:
         return jsonify({'error': 'No JSON body'}), 400
-    memory_idx  = body.get('memoryIdx')
+    memory_idx = body.get('memoryIdx')
     wallet_addr = body.get('wallet', '').strip().lower()
-    signature   = body.get('signature', '')
-    message     = body.get('message', '')
-    visibility  = body.get('visibility', '')
+    signature = body.get('signature', '')
+    message = body.get('message', '')
+    visibility = body.get('visibility', '')
     if not memory_idx or not wallet_addr or not signature or not message:
         return jsonify({'error': 'memoryIdx, wallet, signature, and message are required'}), 400
     if visibility not in ('public', 'private'):
         return jsonify({'error': 'visibility must be "public" or "private"'}), 400
-    # Verify wallet signature — proves the caller owns the wallet
-    try:
-        msg_hash  = encode_defunct(text=message)
-        recovered = Account.recover_message(msg_hash, signature=signature)
-        if recovered.lower() != wallet_addr:
-            return jsonify({'error': 'Signature mismatch — could not verify wallet ownership'}), 401
-    except Exception as e:
-        return jsonify({'error': f'Signature verification failed: {str(e)}'}), 401
-    # Store override — frontend only applies it when setter === memory creator
+    refused = _guard_orcavault_owner_action(
+        body, wallet_addr, signature, message, memory_idx, visibility=visibility)
+    if refused:
+        return refused
+    number = _whole_memory_number(memory_idx)
     overrides = load_orcavault_visibility()
-    overrides[str(memory_idx)] = {'setter': wallet_addr, 'visibility': visibility}
+    overrides[str(number)] = {'setter': wallet_addr, 'visibility': visibility}
     save_orcavault_visibility(overrides)
-    print(f"OrcaVault visibility: memory={memory_idx} wallet={wallet_addr} visibility={visibility}")
-    return jsonify({'success': True, 'memoryIdx': str(memory_idx), 'visibility': visibility})
+    print(f"OrcaVault visibility: memory={number} visibility={visibility}")
+    return jsonify({'success': True, 'memoryIdx': str(number), 'visibility': visibility})
 
 # ─── OrcaVault 3-level moderation (GitHub-backed, survives all redeploys) ──────
 
