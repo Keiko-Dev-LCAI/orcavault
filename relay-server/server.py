@@ -108,10 +108,10 @@ def _approved_table():
 
 
 def _floor_table():
-    """Today's public hidden ids, beside this program. A missing file is empty."""
+    """Today's public hidden ids, beside this program. A missing file is not known."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hidden_floor.json')
     if not os.path.isfile(path):
-        return {}, True
+        return {}, False
     try:
         with open(path, 'r', encoding='utf-8') as handle:
             data = json.load(handle)
@@ -146,17 +146,78 @@ def _saved_ids(path):
     return [str(item) for item in data], True
 
 
-def _remote_ids(reader):
-    """No token means there is no remote list. A failed read is not an empty list."""
+_REMOTE_GAP = 300
+_remote_guard = threading.Lock()
+_remote_state = {}
+_remote_wait = []
+_remote_busy = False
+
+
+def _remote_ids(key, reader):
+    """No token means there is no remote list.
+
+    A visitor never waits for GitHub. The last good list is kept, one refresh
+    runs at a time, and a failure waits the same five minutes as a success.
+    """
     if not GITHUB_TOKEN:
         return [], True
-    try:
-        data = reader()
-    except Exception:
-        return [], False
-    if not isinstance(data, list):
-        return [], False
-    return [str(item) for item in data], True
+    now = time.monotonic()
+    with _remote_guard:
+        state = _remote_state.get(key)
+        if state is None:
+            state = {'ids': [], 'ok': False, 'at': 0.0, 'queued': False}
+            _remote_state[key] = state
+        if (now - state['at']) >= _REMOTE_GAP and not state['queued']:
+            state['queued'] = True
+            _remote_wait.append((key, reader, state))
+            _remote_kick()
+        return list(state['ids']), bool(state['ok'])
+
+
+def _remote_kick():
+    """Start the single refresher. The caller already holds _remote_guard."""
+    global _remote_busy
+    if _remote_busy:
+        return
+    _remote_busy = True
+    threading.Thread(target=_remote_worker, daemon=True).start()
+
+
+def _remote_worker():
+    """Refresh queued lists one at a time, off the visitor's request."""
+    global _remote_busy
+    while True:
+        with _remote_guard:
+            if not _remote_wait:
+                _remote_busy = False
+                return
+            key, reader, state = _remote_wait.pop(0)
+        data = None
+        try:
+            data = reader()
+        except Exception:
+            data = None
+        with _remote_guard:
+            if _remote_state.get(key) is not state:
+                continue
+            if isinstance(data, list):
+                state['ids'] = [str(item) for item in data]
+                state['ok'] = True
+            else:
+                state['ok'] = False
+            state['at'] = time.monotonic()
+            state['queued'] = False
+
+
+def _remote_idle(timeout=2.0):
+    """Wait until a test's background refresh has finished."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with _remote_guard:
+            if not _remote_busy and not _remote_wait:
+                return True
+        time.sleep(0.01)
+    return False
 
 
 def _saved_map(path):
@@ -4313,6 +4374,7 @@ def lighttube_get_hidden():
     """Public hidden ids. Always 200. complete is false when any part could not be read."""
     saved, saved_ok = _saved_ids(LIGHTTUBE_HIDDEN_FILE)
     remote, remote_ok = _remote_ids(
+        GITHUB_THUMB_REPO + ':moderation/permanent_hidden.json',
         lambda: _github_read_json('moderation/permanent_hidden.json'))
     table, table_ok = _floor_table()
     floor, floor_ok = _ids_of(table, table_ok, 'lighttube')
@@ -4659,6 +4721,7 @@ def orcavault_get_hidden():
     floor, floor_ok = _ids_of(table, table_ok, 'orcavault')
     hidden = _with_closed_archives(saved + list(ORCAVAULT_HIDDEN_SEED) + floor)
     remote, remote_ok = _remote_ids(
+        ORCAVAULT_GITHUB_REPO + ':moderation/perm_removed.json',
         lambda: _github_read_json_repo(
             ORCAVAULT_GITHUB_REPO, ORCAVAULT_GITHUB_BRANCH,
             'moderation/perm_removed.json'))
@@ -4667,6 +4730,7 @@ def orcavault_get_hidden():
     vault_floor, vault_floor_ok = _ids_of(table, table_ok, 'orcavault_vaults')
     visible, visible_ok = _saved_map(ORCAVAULT_VISIBILITY_FILE)
     banned, banned_ok = _remote_ids(
+        ORCAVAULT_GITHUB_REPO + ':moderation/banned_wallets.json',
         lambda: _github_read_json_repo(
             ORCAVAULT_GITHUB_REPO, ORCAVAULT_GITHUB_BRANCH,
             'moderation/banned_wallets.json'))
@@ -5857,6 +5921,7 @@ def lighttunes_get_hidden():
     """Public hidden ids. Always 200. complete is false when any part could not be read."""
     saved, saved_ok = _saved_ids(LIGHTTUNES_HIDDEN_FILE)
     remote, remote_ok = _remote_ids(
+        LIGHTTUNES_GITHUB_REPO + ':moderation/permanent_hidden.json',
         lambda: _github_read_json_repo(
             LIGHTTUNES_GITHUB_REPO, LIGHTTUNES_GITHUB_BRANCH,
             'moderation/permanent_hidden.json'))
