@@ -124,6 +124,23 @@ class ApprovedOnlyTest(unittest.TestCase):
     def _client(self):
         return server.app.test_client()
 
+    def _floor(self, kind):
+        path = os.path.join(os.path.dirname(server.__file__), 'hidden_floor.json')
+        with open(path, encoding='utf-8') as handle:
+            data = json.load(handle)
+        return {str(item) for item in data.get(kind, [])}
+
+    def _holds_floor(self, body, route, closed, tube_floor, tune_floor, vault_floor):
+        hidden = set(body.get('hidden') or [])
+        if route.endswith('/orcavault/hidden'):
+            self.assertTrue(closed <= hidden, route)
+            self.assertTrue(closed <= set(body['perm_removed']), route)
+            self.assertTrue(vault_floor <= set(body['hidden_vaults']), route)
+        elif route.endswith('/lighttube/hidden'):
+            self.assertTrue(tube_floor <= hidden, route)
+        else:
+            self.assertTrue(tune_floor <= hidden, route)
+
     def _write_approved(self, data):
         path = os.path.join(_TMP, 'approved.json')
         with open(path, 'w', encoding='utf-8') as handle:
@@ -342,19 +359,29 @@ class ApprovedOnlyTest(unittest.TestCase):
         self.assertEqual(tunes, {'42': {'title': 'Song'}})
         views = client.get('/api/lighttunes/views').get_json()
         self.assertEqual(views['views'], {'42': 4})
-        hidden = client.get('/api/lighttube/hidden').get_json()['hidden']
-        self.assertEqual(set(hidden), {'v3-42', 'v3-7'})
-        songs = client.get('/api/lighttunes/hidden').get_json()['hidden']
-        self.assertEqual(set(songs), {'v1-42', '7'})
+        tube_floor = self._floor('lighttube')
+        hidden = client.get('/api/lighttube/hidden').get_json()
+        self.assertTrue(hidden['complete'])
+        self.assertEqual(set(hidden['hidden']), {'v3-42', 'v3-7'} | tube_floor)
+        songs = client.get('/api/lighttunes/hidden').get_json()
+        self.assertTrue(songs['complete'])
+        self.assertEqual(set(songs['hidden']), {'v1-42', '7'} | self._floor('lighttunes'))
+        saved_visibility = {
+            'v3-42': {'visibility': 'public'},
+            'v3-7': {'visibility': 'private'},
+        }
         before = len(self.github)
         # The live file has no archive numbers, so this request must not read a remote list.
         os.environ.pop('APPROVED_ITEMS_FILE', None)
         empty = client.get('/api/orcavault/hidden')
         closed = {str(number) for number in server._VAULT_NEVER}
+        self.assertEqual(self._floor('orcavault'), closed)
+        self.assertTrue(empty.get_json()['complete'])
         self.assertEqual(set(empty.get_json()['hidden']), {'v3-42', 'v3-7'} | closed)
         self.assertEqual(set(empty.get_json()['perm_removed']), closed)
-        self.assertEqual(empty.get_json()['visibility_overrides'], {})
+        self.assertEqual(empty.get_json()['visibility_overrides'], saved_visibility)
         self.assertEqual(empty.get_json()['banned_wallets'], [])
+        self.assertTrue(self._floor('orcavault_vaults') <= set(empty.get_json()['hidden_vaults']))
         self.assertEqual(len(self.github), before)
         self._write_approved({
             'lighttube': ['v3-42'],
@@ -362,8 +389,9 @@ class ApprovedOnlyTest(unittest.TestCase):
             'orcavault': ['v3-42', '7-1'],
         })
         shown = client.get('/api/orcavault/hidden').get_json()
+        self.assertTrue(shown['complete'])
         self.assertEqual(set(shown['hidden']), {'v3-42', 'v3-7'} | closed)
-        self.assertEqual(list(shown['visibility_overrides']), ['v3-42'])
+        self.assertEqual(shown['visibility_overrides'], saved_visibility)
         self.assertEqual(self.builds, [])
 
     def test_hidden_lists_present_missing_and_damaged(self):
@@ -374,6 +402,9 @@ class ApprovedOnlyTest(unittest.TestCase):
             server.ORCAVAULT_HIDDEN_FILE: '/api/orcavault/hidden',
         }
         client = self._client()
+        tube_floor = self._floor('lighttube')
+        tune_floor = self._floor('lighttunes')
+        vault_floor = self._floor('orcavault_vaults')
         for path in files:
             if os.path.exists(path):
                 os.remove(path)
@@ -382,38 +413,51 @@ class ApprovedOnlyTest(unittest.TestCase):
             self.assertEqual(resp.status_code, 200, route)
             self.assertFalse(os.path.exists(path), route)
             body = resp.get_json()
-            if route.endswith('/orcavault/hidden'):
-                self.assertEqual(set(body['hidden']), closed)
-                self.assertEqual(set(body['perm_removed']), closed)
-            else:
-                self.assertEqual(body['hidden'], [])
+            self.assertTrue(body['complete'], route)
+            self._holds_floor(body, route, closed, tube_floor, tune_floor, vault_floor)
         for path, route in files.items():
             with open(path, 'w', encoding='utf-8') as handle:
                 json.dump(['99', 'v2-3'], handle)
             resp = client.get(route)
             self.assertEqual(resp.status_code, 200, route)
             body = resp.get_json()
+            self.assertTrue(body['complete'], route)
             hidden = set(body['hidden'] if 'hidden' in body else [])
             self.assertIn('99', hidden, route)
             self.assertIn('v2-3', hidden, route)
+            self._holds_floor(body, route, closed, tube_floor, tune_floor, vault_floor)
             if route.endswith('/orcavault/hidden'):
-                self.assertTrue(closed <= set(body['hidden']))
-                self.assertTrue(closed <= set(body['perm_removed']))
                 self.assertIn(str(server.orcavault_item_number('v2-3')), set(body['hidden']))
         for path, route in files.items():
             with open(path, 'w', encoding='utf-8') as handle:
                 handle.write('{')
             resp = client.get(route)
-            self.assertEqual(resp.status_code, 503, route)
-            self.assertEqual(resp.get_data(as_text=True), server._LIST_UNREADABLE)
-            self.assertIsNone(resp.get_json())
+            self.assertEqual(resp.status_code, 200, route)
+            body = resp.get_json()
+            self.assertFalse(body['complete'], route)
+            self._holds_floor(body, route, closed, tube_floor, tune_floor, vault_floor)
             with open(path, encoding='utf-8') as handle:
                 self.assertEqual(handle.read(), '{')
             os.remove(path)
+        with open(server.ORCAVAULT_VISIBILITY_FILE, 'w', encoding='utf-8') as handle:
+            json.dump(['not-a-map'], handle)
+        listed = client.get('/api/orcavault/hidden')
+        self.assertEqual(listed.status_code, 200)
+        listed_body = listed.get_json()
+        self.assertFalse(listed_body['complete'])
+        self.assertEqual(listed_body['visibility_overrides'], {})
+        self._holds_floor(listed_body, '/api/orcavault/hidden', closed, tube_floor, tune_floor, vault_floor)
+        with open(server.ORCAVAULT_VISIBILITY_FILE, encoding='utf-8') as handle:
+            self.assertEqual(json.load(handle), ['not-a-map'])
+        os.remove(server.ORCAVAULT_VISIBILITY_FILE)
         server.GITHUB_TOKEN = 'present'
         try:
-            resp = client.get('/api/orcavault/hidden')
-            self.assertEqual(resp.status_code, 503)
+            for route in files.values():
+                resp = client.get(route)
+                self.assertEqual(resp.status_code, 200, route)
+                body = resp.get_json()
+                self.assertFalse(body['complete'], route)
+                self._holds_floor(body, route, closed, tube_floor, tune_floor, vault_floor)
             self.assertGreater(len(self.github), 0)
         finally:
             server.GITHUB_TOKEN = ''

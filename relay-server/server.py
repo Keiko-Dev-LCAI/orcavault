@@ -107,11 +107,70 @@ def _approved_table():
     return table
 
 
-class _ListUnreadable(Exception):
-    """A saved list is on disk, or was asked for, and could not be read."""
+def _floor_table():
+    """Today's public hidden ids, beside this program. A missing file is empty."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hidden_floor.json')
+    if not os.path.isfile(path):
+        return {}, True
+    try:
+        with open(path, 'r', encoding='utf-8') as handle:
+            data = json.load(handle)
+    except Exception:
+        return {}, False
+    if not isinstance(data, dict):
+        return {}, False
+    return data, True
 
 
-_LIST_UNREADABLE = 'This list cannot be read right now.'
+def _ids_of(table, ok, kind):
+    """Ids for one floor key. A bad value is not known, and the file is left as it is."""
+    if not ok:
+        return [], False
+    values = table.get(str(kind), [])
+    if not isinstance(values, list):
+        return [], False
+    return [str(item) for item in values], True
+
+
+def _saved_ids(path):
+    """Ids in a saved list. A missing file is empty and known. A bad file is not known."""
+    if not path or not os.path.isfile(path):
+        return [], True
+    try:
+        with open(path, 'r', encoding='utf-8') as handle:
+            data = json.load(handle)
+    except Exception:
+        return [], False
+    if not isinstance(data, list):
+        return [], False
+    return [str(item) for item in data], True
+
+
+def _remote_ids(reader):
+    """No token means there is no remote list. A failed read is not an empty list."""
+    if not GITHUB_TOKEN:
+        return [], True
+    try:
+        data = reader()
+    except Exception:
+        return [], False
+    if not isinstance(data, list):
+        return [], False
+    return [str(item) for item in data], True
+
+
+def _saved_map(path):
+    """A saved map, as stored. A missing file is empty and known. A bad file is not known."""
+    if not path or not os.path.isfile(path):
+        return {}, True
+    try:
+        with open(path, 'r', encoding='utf-8') as handle:
+            data = json.load(handle)
+    except Exception:
+        return {}, False
+    if not isinstance(data, dict):
+        return {}, False
+    return data, True
 
 
 def _raw_blocked(value):
@@ -199,30 +258,6 @@ def _filter_ids(kind, values):
         value for value in values
         if str(value) in allowed and not _raw_blocked(value)
     ]
-
-
-def _saved_id_list(path):
-    """Ids in a saved list. A missing file is empty. A file that cannot be read raises."""
-    if not path or not os.path.isfile(path):
-        return []
-    try:
-        with open(path, 'r', encoding='utf-8') as handle:
-            data = json.load(handle)
-    except Exception as exc:
-        raise _ListUnreadable() from exc
-    if not isinstance(data, list):
-        raise _ListUnreadable()
-    return [str(item) for item in data]
-
-
-def _remote_id_list(reader):
-    """No token means there is no remote list. A failed read is not an empty list."""
-    if not GITHUB_TOKEN:
-        return []
-    data = reader()
-    if not isinstance(data, list):
-        raise _ListUnreadable()
-    return [str(item) for item in data]
 
 
 def _id_list(values):
@@ -4275,19 +4310,17 @@ def relay_status():
 
 @app.route('/api/lighttube/hidden', methods=['GET'])
 def lighttube_get_hidden():
-    """
-    Public endpoint — returns list of hidden video IDs for LightTube feed filtering.
-    No auth required: the list itself isn't sensitive.
-    The saved list is returned whole. Item numbers here are not the film.
-    """
-    try:
-        hidden = _saved_id_list(LIGHTTUBE_HIDDEN_FILE)
-        hidden.extend(_remote_id_list(
-            lambda: _github_read_json('moderation/permanent_hidden.json')))
-        hidden.extend(LIGHTTUBE_HIDDEN_SEED)
-    except _ListUnreadable:
-        return _LIST_UNREADABLE, 503
-    return jsonify({'hidden': _id_list(hidden)})
+    """Public hidden ids. Always 200. complete is false when any part could not be read."""
+    saved, saved_ok = _saved_ids(LIGHTTUBE_HIDDEN_FILE)
+    remote, remote_ok = _remote_ids(
+        lambda: _github_read_json('moderation/permanent_hidden.json'))
+    table, table_ok = _floor_table()
+    floor, floor_ok = _ids_of(table, table_ok, 'lighttube')
+    hidden = saved + remote + list(LIGHTTUBE_HIDDEN_SEED) + floor
+    return jsonify({
+        'hidden': _id_list(hidden),
+        'complete': bool(saved_ok and remote_ok and floor_ok),
+    })
 
 @app.route('/api/lighttube/hide', methods=['POST'])
 def lighttube_hide():
@@ -4616,32 +4649,37 @@ def lighttube_set_override():
 
 @app.route('/api/orcavault/hidden', methods=['GET'])
 def orcavault_get_hidden():
-    """Public endpoint — returns hidden IDs, permanently removed IDs, banned wallets, and visibility overrides.
+    """Public hidden ids. Always 200, and never shorter than today's floor.
 
-    Hidden ids are not content. The saved lists stay whole, and the closed archive
-    numbers are always included, whatever the files hold. A file that exists and
-    cannot be read answers 503 instead of an empty list.
+    complete is false when any part could not be read. The saved visibility map
+    is returned as stored.
     """
-    try:
-        hidden = _with_closed_archives(
-            _saved_id_list(ORCAVAULT_HIDDEN_FILE) + list(ORCAVAULT_HIDDEN_SEED))
-        perm = _with_closed_archives(_remote_id_list(
-            lambda: _github_read_json_repo(
-                ORCAVAULT_GITHUB_REPO, ORCAVAULT_GITHUB_BRANCH,
-                'moderation/perm_removed.json')))
-        hidden_vaults = _saved_id_list(ORCAVAULT_HIDDEN_VAULTS_FILE)
-    except _ListUnreadable:
-        return _LIST_UNREADABLE, 503
-    if GITHUB_TOKEN:
-        banned = list(get_ov_banned_wallets())
-    else:
-        banned = []
+    saved, saved_ok = _saved_ids(ORCAVAULT_HIDDEN_FILE)
+    table, table_ok = _floor_table()
+    floor, floor_ok = _ids_of(table, table_ok, 'orcavault')
+    hidden = _with_closed_archives(saved + list(ORCAVAULT_HIDDEN_SEED) + floor)
+    remote, remote_ok = _remote_ids(
+        lambda: _github_read_json_repo(
+            ORCAVAULT_GITHUB_REPO, ORCAVAULT_GITHUB_BRANCH,
+            'moderation/perm_removed.json'))
+    perm = _with_closed_archives(remote)
+    vaults, vaults_ok = _saved_ids(ORCAVAULT_HIDDEN_VAULTS_FILE)
+    vault_floor, vault_floor_ok = _ids_of(table, table_ok, 'orcavault_vaults')
+    visible, visible_ok = _saved_map(ORCAVAULT_VISIBILITY_FILE)
+    banned, banned_ok = _remote_ids(
+        lambda: _github_read_json_repo(
+            ORCAVAULT_GITHUB_REPO, ORCAVAULT_GITHUB_BRANCH,
+            'moderation/banned_wallets.json'))
+    complete = all((
+        saved_ok, floor_ok, remote_ok, vaults_ok, vault_floor_ok, visible_ok, banned_ok,
+    ))
     return jsonify({
         'hidden': _id_list(hidden),
         'perm_removed': _id_list(perm),
-        'banned_wallets': banned,
-        'visibility_overrides': _filter_map('orcavault', load_orcavault_visibility()),
-        'hidden_vaults': _id_list(hidden_vaults),
+        'banned_wallets': [item.lower() for item in banned],
+        'visibility_overrides': visible,
+        'hidden_vaults': _id_list(vaults + vault_floor),
+        'complete': complete,
     })
 
 
@@ -5816,17 +5854,19 @@ def lighttunes_record_view():
 
 @app.route('/api/lighttunes/hidden', methods=['GET'])
 def lighttunes_get_hidden():
-    """The saved song list, whole. A file that cannot be read is not an empty list."""
-    try:
-        hidden = _saved_id_list(LIGHTTUNES_HIDDEN_FILE)
-        hidden.extend(_remote_id_list(
-            lambda: _github_read_json_repo(
-                LIGHTTUNES_GITHUB_REPO, LIGHTTUNES_GITHUB_BRANCH,
-                'moderation/permanent_hidden.json')))
-        hidden.extend(LIGHTTUNES_HIDDEN_SEED)
-    except _ListUnreadable:
-        return _LIST_UNREADABLE, 503
-    return jsonify({'hidden': _id_list(hidden)})
+    """Public hidden ids. Always 200. complete is false when any part could not be read."""
+    saved, saved_ok = _saved_ids(LIGHTTUNES_HIDDEN_FILE)
+    remote, remote_ok = _remote_ids(
+        lambda: _github_read_json_repo(
+            LIGHTTUNES_GITHUB_REPO, LIGHTTUNES_GITHUB_BRANCH,
+            'moderation/permanent_hidden.json'))
+    table, table_ok = _floor_table()
+    floor, floor_ok = _ids_of(table, table_ok, 'lighttunes')
+    hidden = saved + remote + list(LIGHTTUNES_HIDDEN_SEED) + floor
+    return jsonify({
+        'hidden': _id_list(hidden),
+        'complete': bool(saved_ok and remote_ok and floor_ok),
+    })
 
 @app.route('/api/lighttunes/hide', methods=['POST'])
 def lighttunes_hide():
