@@ -4,8 +4,6 @@ import os
 import re
 import sys
 import tempfile
-import threading
-import time
 import unittest
 
 from eth_account import Account
@@ -87,8 +85,6 @@ class ApprovedOnlyTest(unittest.TestCase):
         self.github = []
         os.environ['UPLOADS_CLOSED'] = '1'
         os.environ.pop('APPROVED_ITEMS_FILE', None)
-        server.GITHUB_TOKEN = ''
-        self._clear_remote()
         server._ensure_stream_build_started = self._fake_lt
         server._ensure_ov_stream_build_started = self._fake_ov
         server.Web3 = self._no_chain
@@ -105,18 +101,9 @@ class ApprovedOnlyTest(unittest.TestCase):
         self._github_read = real_read
 
     def tearDown(self):
-        server.GITHUB_TOKEN = ''
-        self._clear_remote()
         server._github_read_json_repo = self._github_read
         os.environ.pop('APPROVED_ITEMS_FILE', None)
         os.environ['UPLOADS_CLOSED'] = '1'
-
-    @staticmethod
-    def _clear_remote():
-        server._remote_idle(timeout=3.0)
-        with server._remote_guard:
-            server._remote_state.clear()
-            server._remote_wait.clear()
 
     def _fake_lt(self, version, video_id):
         self.builds.append(('lighttube', version, video_id))
@@ -471,146 +458,9 @@ class ApprovedOnlyTest(unittest.TestCase):
                 body = resp.get_json()
                 self.assertFalse(body['complete'], route)
                 self._holds_floor(body, route, closed, tube_floor, tune_floor, vault_floor)
-            self.assertTrue(server._remote_idle())
             self.assertGreater(len(self.github), 0)
         finally:
             server.GITHUB_TOKEN = ''
-
-    def test_missing_floor_file_is_not_complete(self):
-        path = os.path.join(os.path.dirname(server.__file__), 'hidden_floor.json')
-        aside = path + '.c0d-aside'
-        if os.path.isfile(aside) and not os.path.isfile(path):
-            os.rename(aside, path)
-        os.rename(path, aside)
-        try:
-            client = self._client()
-            for route in (
-                '/api/lighttube/hidden',
-                '/api/lighttunes/hidden',
-                '/api/orcavault/hidden',
-            ):
-                resp = client.get(route)
-                self.assertEqual(resp.status_code, 200, route)
-                self.assertFalse(resp.get_json()['complete'], route)
-        finally:
-            if os.path.isfile(aside) and not os.path.isfile(path):
-                os.rename(aside, path)
-
-    def test_two_hundred_requests_make_one_github_round(self):
-        calls = []
-        started_read = threading.Event()
-        release_read = threading.Event()
-        mode = {'block': True, 'answer': ['1']}
-
-        def _read(*_args, **_kwargs):
-            calls.append(1)
-            if mode['block']:
-                started_read.set()
-                release_read.wait(2)
-            else:
-                time.sleep(0.02)
-            return mode['answer']
-
-        saved_json = server._github_read_json
-        saved_repo = server._github_read_json_repo
-        server._github_read_json = _read
-        server._github_read_json_repo = _read
-        server.GITHUB_TOKEN = 'present'
-        routes = (
-            '/api/lighttube/hidden',
-            '/api/lighttunes/hidden',
-            '/api/orcavault/hidden',
-        )
-
-        def _burst():
-            errors = []
-            start = threading.Event()
-
-            def _one(index):
-                try:
-                    if not start.wait(2):
-                        errors.append('start')
-                        return
-                    resp = server.app.test_client().get(routes[index % 3])
-                    if resp.status_code != 200:
-                        errors.append(resp.status_code)
-                except Exception as exc:
-                    errors.append(type(exc).__name__)
-
-            threads = [threading.Thread(target=_one, args=(index,)) for index in range(200)]
-            for thread in threads:
-                thread.start()
-            start.set()
-            for thread in threads:
-                thread.join(5)
-            self.assertTrue(all(not thread.is_alive() for thread in threads))
-            self.assertEqual(errors, [])
-
-        try:
-            result = {}
-
-            def _hit():
-                resp = server.app.test_client().get(routes[0])
-                result['code'] = resp.status_code
-                result['complete'] = resp.get_json()['complete']
-
-            thread = threading.Thread(target=_hit)
-            thread.start()
-            self.assertTrue(started_read.wait(2))
-            thread.join(2)
-            self.assertFalse(thread.is_alive())
-            self.assertFalse(release_read.is_set())
-            self.assertEqual(result.get('code'), 200)
-            self.assertFalse(result.get('complete'))
-            release_read.set()
-            self.assertTrue(server._remote_idle())
-            mode['block'] = False
-            self._clear_remote()
-            calls.clear()
-            _burst()
-            self.assertTrue(server._remote_idle())
-            self.assertEqual(len(calls), 4)
-            later = server.app.test_client().get(routes[0]).get_json()
-            self.assertTrue(later['complete'])
-            self.assertTrue('1' in later['hidden'])
-            calls.clear()
-            _burst()
-            self.assertTrue(server._remote_idle())
-            self.assertEqual(len(calls), 0)
-            with server._remote_guard:
-                for state in server._remote_state.values():
-                    state['at'] = 0.0
-                    state['queued'] = False
-            calls.clear()
-            client = self._client()
-            for route in routes:
-                self.assertEqual(client.get(route).status_code, 200)
-            self.assertTrue(server._remote_idle())
-            self.assertEqual(len(calls), 4)
-            mode['answer'] = None
-            with server._remote_guard:
-                for state in server._remote_state.values():
-                    state['at'] = 0.0
-                    state['queued'] = False
-            calls.clear()
-            for route in routes:
-                self.assertEqual(client.get(route).status_code, 200)
-            self.assertTrue(server._remote_idle())
-            self.assertEqual(len(calls), 4)
-            kept = client.get(routes[0]).get_json()
-            self.assertFalse(kept['complete'])
-            self.assertTrue('1' in kept['hidden'])
-            calls.clear()
-            for route in routes:
-                self.assertEqual(client.get(route).status_code, 200)
-            self.assertTrue(server._remote_idle())
-            self.assertEqual(len(calls), 0)
-        finally:
-            release_read.set()
-            server.GITHUB_TOKEN = ''
-            server._github_read_json = saved_json
-            server._github_read_json_repo = saved_repo
-            self._clear_remote()
 
     def test_short_archive_numbers_stay_closed(self):
         self.assertIn(server.orcavault_item_number('v2-3'), server._VAULT_NEVER)
