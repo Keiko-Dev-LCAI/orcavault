@@ -50,127 +50,6 @@ _CORS_ORIGINS = [o.strip() for o in os.environ.get(
 ).split(",") if o.strip()]
 CORS(app, origins=_CORS_ORIGINS)
 
-# One file says which items may be handed out. A missing or damaged file approves nothing.
-_NOT_IN_DEMO = 'This item is not part of the demo'
-_CLOSED_TEXT = 'This is closed'
-_VAULT_NEVER = frozenset({200003, 300001, 300002})
-_OPEN_ENDPOINTS = frozenset({
-    'health',
-    'lighttube_stream_status',
-    'lighttube_stream_media',
-    'orcavault_stream_status',
-    'orcavault_stream_media',
-    'lighttube_get_thumb',
-    'orcavault_get_thumb',
-    'lighttunes_thumbnail',
-    'lighttunes_get_views',
-    'lighttunes_get_overrides',
-    'lighttube_get_overrides',
-    'lighttube_get_hidden',
-    'lighttunes_get_hidden',
-    'orcavault_get_hidden',
-})
-
-
-def uploads_closed():
-    """Closed unless a deploy sets UPLOADS_CLOSED to something other than 1."""
-    return os.environ.get('UPLOADS_CLOSED', '1') == '1'
-
-
-def _approved_path():
-    """Read the path on every check so a replaced file is seen at once."""
-    return os.environ.get(
-        'APPROVED_ITEMS_FILE',
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), 'approved_items.json'),
-    )
-
-
-def _approved_table():
-    try:
-        with open(_approved_path(), 'r', encoding='utf-8') as handle:
-            data = json.load(handle)
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
-    table = {}
-    for kind, values in data.items():
-        if not isinstance(values, list):
-            return None
-        clean = []
-        for value in values:
-            text = str(value).strip()
-            if not text:
-                return None
-            clean.append(text)
-        table[str(kind)] = set(clean)
-    return table
-
-
-def vault_number_is_blocked(value):
-    """True when the value is one of the archive numbers that stay closed."""
-    text = str(value).strip()
-    parts = [text] if text else []
-    parts.extend(part for part in re.split(r'\D+', text) if part)
-    for part in parts:
-        try:
-            if int(part) in _VAULT_NEVER:
-                return True
-        except (TypeError, ValueError):
-            continue
-    return False
-
-
-def may_hand_out(kind, key):
-    if vault_number_is_blocked(key):
-        return False
-    table = _approved_table()
-    if not isinstance(table, dict):
-        return False
-    return str(key) in table.get(str(kind), set())
-
-
-def demo_miss():
-    return _NOT_IN_DEMO, 404
-
-
-def _allowed(kind):
-    table = _approved_table()
-    if not isinstance(table, dict):
-        return set()
-    return table.get(str(kind), set())
-
-
-def _filter_map(kind, raw):
-    if not isinstance(raw, dict):
-        return {}
-    allowed = _allowed(kind)
-    return {
-        str(key): value for key, value in raw.items()
-        if str(key) in allowed and not vault_number_is_blocked(key)
-    }
-
-
-def _filter_ids(kind, values):
-    allowed = _allowed(kind)
-    return [
-        value for value in values
-        if str(value) in allowed and not vault_number_is_blocked(value)
-    ]
-
-
-@app.before_request
-def _closed_unless_named():
-    """One place, before the body is read. A route that is not named open stays closed."""
-    if not uploads_closed():
-        return None
-    if request.url_rule is None:
-        return None
-    if request.endpoint in _OPEN_ENDPOINTS:
-        return None
-    return _CLOSED_TEXT, 410
-
-
 # ─── Config ───────────────────────────────────────────────────────────────────
 
 RPC_URL                  = "https://rpc.mainnet.lightchain.ai"
@@ -2310,8 +2189,6 @@ def lighttube_upload_progress(job_id):
 @app.route('/api/media/stream/lighttube/<version>/<int:video_id>/status', methods=['GET'])
 def lighttube_stream_status(version, video_id):
     """Poll relay-side assembly of a LightTube video for HTTP Range streaming."""
-    if not may_hand_out('lighttube', f'{version}-{video_id}'):
-        return demo_miss()
     if version not in ('v2', 'v3'):
         return jsonify({'error': 'version must be v2 or v3'}), 400
     try:
@@ -2375,8 +2252,6 @@ def lighttube_stream_status(version, video_id):
 @app.route('/api/media/stream/lighttube/<version>/<int:video_id>', methods=['GET', 'HEAD'])
 def lighttube_stream_media(version, video_id):
     """Stream assembled LightTube video with HTTP Range support (plain video src)."""
-    if not may_hand_out('lighttube', f'{version}-{video_id}'):
-        return demo_miss()
     if version not in ('v2', 'v3'):
         return jsonify({'error': 'version must be v2 or v3'}), 400
     try:
@@ -2414,8 +2289,6 @@ def lighttube_stream_media(version, video_id):
 @app.route('/api/media/stream/orcavault/<version>/<int:memory_id>/status', methods=['GET'])
 def orcavault_stream_status(version, memory_id):
     """Poll relay-side assembly of an OrcaVault chunked memory for HTTP Range streaming."""
-    if not may_hand_out('orcavault', f'{version}-{memory_id}'):
-        return demo_miss()
     if version not in ('v2', 'v3'):
         return jsonify({'error': 'version must be v2 or v3'}), 400
     try:
@@ -2476,8 +2349,6 @@ def orcavault_stream_status(version, memory_id):
 @app.route('/api/media/stream/orcavault/<version>/<int:memory_id>', methods=['GET', 'HEAD'])
 def orcavault_stream_media(version, memory_id):
     """Stream assembled OrcaVault memory with HTTP Range support (plain media src)."""
-    if not may_hand_out('orcavault', f'{version}-{memory_id}'):
-        return demo_miss()
     if version not in ('v2', 'v3'):
         return jsonify({'error': 'version must be v2 or v3'}), 400
     try:
@@ -2514,8 +2385,6 @@ def orcavault_stream_media(version, memory_id):
 @app.route('/api/lighttube/thumb/<version>/<video_id>', methods=['GET'])
 def lighttube_get_thumb(version, video_id):
     """Serve stored thumbnail for a LightTube video. version = v2 or v3."""
-    if not may_hand_out('lighttube', f'{version}-{video_id}'):
-        return demo_miss()
     if version not in ('v2', 'v3'):
         return '', 400
     thumb_path = os.path.join(LIGHTTUBE_THUMBS_DIR, f"{version}_{video_id}.jpg")
@@ -2711,8 +2580,6 @@ def _verify_orcavault_memory_owner(vault_id, item_idx, wallet):
 @app.route('/api/orcavault/thumb/<int:vault_id>/<int:item_idx>', methods=['GET'])
 def orcavault_get_thumb(vault_id, item_idx):
     """Serve stored thumbnail for a Lightchain Archives memory."""
-    if not may_hand_out('orcavault', f'{vault_id}-{item_idx}'):
-        return demo_miss()
     thumb_path = os.path.join(ORCAVAULT_THUMBS_DIR, _ov_thumb_filename(vault_id, item_idx))
     if not os.path.exists(thumb_path):
         return '', 404
@@ -4196,7 +4063,7 @@ def lighttube_get_hidden():
     No auth required: the list itself isn't sensitive.
     """
     hidden = load_hidden_videos()
-    return jsonify({'hidden': _filter_ids('lighttube', hidden)})
+    return jsonify({'hidden': list(hidden)})
 
 @app.route('/api/lighttube/hide', methods=['POST'])
 def lighttube_hide():
@@ -4496,7 +4363,7 @@ def lighttube_update_metadata():
 @app.route('/api/lighttube/overrides', methods=['GET'])
 def lighttube_get_overrides():
     """Public — returns metadata overrides so frontend can apply them over on-chain data."""
-    return jsonify(_filter_map('lighttube', load_lt_overrides()))
+    return jsonify(load_lt_overrides())
 
 @app.route('/api/lighttube/set-override', methods=['POST'])
 def lighttube_set_override():
@@ -4526,25 +4393,17 @@ def lighttube_set_override():
 @app.route('/api/orcavault/hidden', methods=['GET'])
 def orcavault_get_hidden():
     """Public endpoint — returns hidden IDs, permanently removed IDs, banned wallets, and visibility overrides."""
-    if not _allowed('orcavault'):
-        return jsonify({
-            'hidden': [],
-            'perm_removed': [],
-            'banned_wallets': [],
-            'visibility_overrides': {},
-            'hidden_vaults': [],
-        })
     hidden = load_orcavault_hidden()
     perm   = get_ov_permanent_hidden()
     banned = get_ov_banned_wallets()
     vis    = load_orcavault_visibility()
     hidden_vaults = load_orcavault_hidden_vaults()
     return jsonify({
-        'hidden': _filter_ids('orcavault', hidden),
-        'perm_removed': _filter_ids('orcavault', perm),
+        'hidden': list(hidden),
+        'perm_removed': list(perm),
         'banned_wallets': list(banned),
-        'visibility_overrides': _filter_map('orcavault', vis),
-        'hidden_vaults': _filter_ids('orcavault', hidden_vaults),
+        'visibility_overrides': vis,
+        'hidden_vaults': list(hidden_vaults),
     })
 
 
@@ -4639,8 +4498,6 @@ def orcavault_unhide_vault():
     vault_id = body.get('vaultId')
     if vault_id is None:
         return jsonify({'error': 'vaultId required'}), 400
-    if vault_number_is_blocked(vault_id):
-        return _CLOSED_TEXT, 410
     hidden = load_orcavault_hidden_vaults()
     hidden.discard(str(vault_id))
     save_orcavault_hidden_vaults(hidden)
@@ -4681,8 +4538,6 @@ def orcavault_unhide():
         return jsonify({'error': 'Unauthorized'}), 401
     if memory_id is None:
         return jsonify({'error': 'memoryId required'}), 400
-    if vault_number_is_blocked(memory_id):
-        return _CLOSED_TEXT, 410
     hidden = load_orcavault_hidden()
     hidden.discard(str(memory_id))
     save_orcavault_hidden(hidden)
@@ -5225,20 +5080,20 @@ def save_lt_hidden(hidden):
     except Exception as e:
         print(f"Warning: could not save lt_hidden: {e}")
 
-def load_tune_overrides():
+def load_lt_overrides():
     try:
         with open(LIGHTTUNES_OVERRIDES_FILE, 'r') as f:
             return json.load(f)
     except Exception:
         return {}
 
-def save_tune_overrides(overrides):
+def save_lt_overrides(overrides):
     try:
         os.makedirs(os.path.dirname(LIGHTTUNES_OVERRIDES_FILE), exist_ok=True)
         with open(LIGHTTUNES_OVERRIDES_FILE, 'w') as f:
             json.dump(overrides, f, indent=2)
     except Exception as e:
-        print(f"Warning: could not save tune overrides: {e}")
+        print(f"Warning: could not save lt_overrides: {e}")
 
 def _lt_view_key(song_id):
     key = str(song_id).replace('v1-', '').strip()
@@ -5688,22 +5543,10 @@ def lighttunes_upload_progress(job_id):
         return jsonify({'error': 'Job not found'}), 404
     return jsonify(job)
 
-def _tune_keep(raw):
-    """Keep song maps whose number is approved. v1- prefixes count as the same song."""
-    if not isinstance(raw, dict):
-        return {}
-    kept = {}
-    for key, value in raw.items():
-        song = _lt_view_key(key)
-        if song and may_hand_out('lighttunes', song):
-            kept[song] = value
-    return kept
-
-
 @app.route('/api/lighttunes/views', methods=['GET'])
 def lighttunes_get_views():
     """Public play counts per song (finished listens on public tracks)."""
-    return jsonify({'views': _tune_keep(load_lt_views())})
+    return jsonify({'views': load_lt_views()})
 
 @app.route('/api/lighttunes/view', methods=['POST'])
 def lighttunes_record_view():
@@ -5719,12 +5562,8 @@ def lighttunes_record_view():
 
 @app.route('/api/lighttunes/hidden', methods=['GET'])
 def lighttunes_get_hidden():
-    hidden = []
-    for value in load_lt_hidden():
-        song = _lt_view_key(value)
-        if song and may_hand_out('lighttunes', song) and song not in hidden:
-            hidden.append(song)
-    return jsonify({'hidden': hidden})
+    hidden = load_lt_hidden()
+    return jsonify({'hidden': list(hidden)})
 
 @app.route('/api/lighttunes/hide', methods=['POST'])
 def lighttunes_hide():
@@ -5804,7 +5643,7 @@ def lighttunes_moderation_lists():
 
 @app.route('/api/lighttunes/overrides', methods=['GET'])
 def lighttunes_get_overrides():
-    return jsonify(_tune_keep(load_tune_overrides()))
+    return jsonify(load_lt_overrides())
 
 @app.route('/api/lighttunes/set-override', methods=['POST'])
 def lighttunes_set_override():
@@ -5816,7 +5655,7 @@ def lighttunes_set_override():
     sid = str(body.get('songId', ''))
     if not sid:
         return jsonify({'error': 'songId required'}), 400
-    overrides = load_tune_overrides()
+    overrides = load_lt_overrides()
     entry = overrides.get(sid, {})
     for field in ('title', 'artist', 'genre', 'description', 'uploader'):
         if field in body:
@@ -5824,26 +5663,17 @@ def lighttunes_set_override():
     if 'forceExplicit' in body:
         entry['forceExplicit'] = bool(body['forceExplicit'])
     overrides[sid] = entry
-    save_tune_overrides(overrides)
+    save_lt_overrides(overrides)
     return jsonify({'success': True, 'songId': sid, 'override': entry})
 
 @app.route('/api/lighttunes/thumbnail/<path:filename>', methods=['GET'])
 def lighttunes_thumbnail(filename):
-    """Serve a song picture only when that song is approved."""
-    song = None
-    if (
-        isinstance(filename, str)
-        and filename == os.path.basename(filename)
-        and filename.startswith('v1_')
-        and filename.endswith('.jpg')
-    ):
-        song = _lt_view_key(filename[3:-4])
-    if not song or not may_hand_out('lighttunes', song):
-        return demo_miss()
-    thumb_path = os.path.join(LIGHTTUNES_THUMBS_DIR, f'v1_{song}.jpg')
+    """Serve thumbnails from disk if present."""
+    thumb_path = os.path.join(LIGHTTUNES_THUMBS_DIR, filename)
     if os.path.exists(thumb_path):
+        from flask import send_file
         return send_file(thumb_path, mimetype='image/jpeg')
-    return demo_miss()
+    return '', 404
 
 # ─── end LightTunes ───────────────────────────────────────────────────────────
 
