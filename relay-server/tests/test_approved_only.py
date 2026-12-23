@@ -343,15 +343,18 @@ class ApprovedOnlyTest(unittest.TestCase):
         views = client.get('/api/lighttunes/views').get_json()
         self.assertEqual(views['views'], {'42': 4})
         hidden = client.get('/api/lighttube/hidden').get_json()['hidden']
-        self.assertEqual(hidden, ['v3-42'])
+        self.assertEqual(set(hidden), {'v3-42', 'v3-7'})
         songs = client.get('/api/lighttunes/hidden').get_json()['hidden']
-        self.assertEqual(songs, ['42'])
+        self.assertEqual(set(songs), {'v1-42', '7'})
         before = len(self.github)
         # The live file has no archive numbers, so this request must not read a remote list.
         os.environ.pop('APPROVED_ITEMS_FILE', None)
         empty = client.get('/api/orcavault/hidden')
-        self.assertEqual(empty.get_json()['hidden'], [])
+        closed = {str(number) for number in server._VAULT_NEVER}
+        self.assertEqual(set(empty.get_json()['hidden']), {'v3-42', 'v3-7'} | closed)
+        self.assertEqual(set(empty.get_json()['perm_removed']), closed)
         self.assertEqual(empty.get_json()['visibility_overrides'], {})
+        self.assertEqual(empty.get_json()['banned_wallets'], [])
         self.assertEqual(len(self.github), before)
         self._write_approved({
             'lighttube': ['v3-42'],
@@ -359,9 +362,117 @@ class ApprovedOnlyTest(unittest.TestCase):
             'orcavault': ['v3-42', '7-1'],
         })
         shown = client.get('/api/orcavault/hidden').get_json()
-        self.assertEqual(shown['hidden'], ['v3-42'])
+        self.assertEqual(set(shown['hidden']), {'v3-42', 'v3-7'} | closed)
         self.assertEqual(list(shown['visibility_overrides']), ['v3-42'])
         self.assertEqual(self.builds, [])
+
+    def test_hidden_lists_present_missing_and_damaged(self):
+        closed = {str(number) for number in server._VAULT_NEVER}
+        files = {
+            server.LIGHTTUBE_HIDDEN_FILE: '/api/lighttube/hidden',
+            server.LIGHTTUNES_HIDDEN_FILE: '/api/lighttunes/hidden',
+            server.ORCAVAULT_HIDDEN_FILE: '/api/orcavault/hidden',
+        }
+        client = self._client()
+        for path in files:
+            if os.path.exists(path):
+                os.remove(path)
+        for path, route in files.items():
+            resp = client.get(route)
+            self.assertEqual(resp.status_code, 200, route)
+            self.assertFalse(os.path.exists(path), route)
+            body = resp.get_json()
+            if route.endswith('/orcavault/hidden'):
+                self.assertEqual(set(body['hidden']), closed)
+                self.assertEqual(set(body['perm_removed']), closed)
+            else:
+                self.assertEqual(body['hidden'], [])
+        for path, route in files.items():
+            with open(path, 'w', encoding='utf-8') as handle:
+                json.dump(['99', 'v2-3'], handle)
+            resp = client.get(route)
+            self.assertEqual(resp.status_code, 200, route)
+            body = resp.get_json()
+            hidden = set(body['hidden'] if 'hidden' in body else [])
+            self.assertIn('99', hidden, route)
+            self.assertIn('v2-3', hidden, route)
+            if route.endswith('/orcavault/hidden'):
+                self.assertTrue(closed <= set(body['hidden']))
+                self.assertTrue(closed <= set(body['perm_removed']))
+                self.assertIn(str(server.orcavault_item_number('v2-3')), set(body['hidden']))
+        for path, route in files.items():
+            with open(path, 'w', encoding='utf-8') as handle:
+                handle.write('{')
+            resp = client.get(route)
+            self.assertEqual(resp.status_code, 503, route)
+            self.assertEqual(resp.get_data(as_text=True), server._LIST_UNREADABLE)
+            self.assertIsNone(resp.get_json())
+            with open(path, encoding='utf-8') as handle:
+                self.assertEqual(handle.read(), '{')
+            os.remove(path)
+        server.GITHUB_TOKEN = 'present'
+        try:
+            resp = client.get('/api/orcavault/hidden')
+            self.assertEqual(resp.status_code, 503)
+            self.assertGreater(len(self.github), 0)
+        finally:
+            server.GITHUB_TOKEN = ''
+
+    def test_short_archive_numbers_stay_closed(self):
+        self.assertIn(server.orcavault_item_number('v2-3'), server._VAULT_NEVER)
+        self.assertIn(server.orcavault_item_number('v3-1'), server._VAULT_NEVER)
+        self.assertIn(server.orcavault_item_number('v3-2'), server._VAULT_NEVER)
+        self.assertFalse(server.vault_number_is_blocked('v3-42'))
+        self.assertFalse(server.vault_number_is_blocked(7))
+        listed = [str(number) for number in server._VAULT_NEVER]
+        self._write_approved({
+            'lighttube': ['v3-1', 'v2-3'],
+            'lighttunes': [],
+            'orcavault': ['v2-3', 'v3-1', 'v3-2'] + listed,
+        })
+        self.assertTrue(server.may_hand_out('lighttube', 'v3-1'))
+        self.assertTrue(server.may_hand_out('lighttube', 'v2-3'))
+        for key in ('v2-3', 'v3-1', 'v3-2'):
+            self.assertTrue(server.vault_number_is_blocked(key), key)
+            self.assertFalse(server.may_hand_out('orcavault', key), key)
+        for number in server._VAULT_NEVER:
+            self.assertFalse(server.may_hand_out('orcavault', str(number)))
+        self._plant_stream(server.OV_STREAM_CACHE_DIR, 'orcavault-v2-3', '.bin')
+        os.makedirs(server.ORCAVAULT_THUMBS_DIR, exist_ok=True)
+        blocked = sorted(server._VAULT_NEVER)[0]
+        thumb = os.path.join(server.ORCAVAULT_THUMBS_DIR, f'7_{blocked}.jpg')
+        with open(thumb, 'wb') as handle:
+            handle.write(_OTHER)
+        client = self._client()
+        paths = [
+            '/api/media/stream/orcavault/v2/3',
+            '/api/media/stream/orcavault/v2/3/status',
+            '/api/media/stream/orcavault/v3/1',
+            '/api/media/stream/orcavault/v3/1/status',
+            '/api/media/stream/orcavault/v3/2',
+            '/api/media/stream/orcavault/v3/2/status',
+            f'/api/orcavault/thumb/7/{blocked}',
+        ]
+        for path in paths:
+            resp = client.get(path)
+            self.assertEqual(resp.status_code, 404, path)
+            self.assertEqual(resp.get_data(as_text=True), server._NOT_IN_DEMO, path)
+            self.assertNotEqual(resp.data, _OTHER)
+            head = client.head(path)
+            self.assertEqual(head.status_code, 404, path)
+        self.assertEqual(self.builds, [])
+        server.LIGHTTUBE_ADMIN_KEY = 'test-admin'
+        os.environ['UPLOADS_CLOSED'] = '0'
+        try:
+            for key in ('v2-3', 'v3-1', 'v3-2'):
+                resp = client.post('/api/orcavault/unhide', json={
+                    'memoryId': key, 'adminKey': 'test-admin',
+                })
+                self.assertEqual(resp.status_code, 410, key)
+                self.assertEqual(resp.get_data(as_text=True), server._CLOSED_TEXT)
+        finally:
+            server.LIGHTTUBE_ADMIN_KEY = ''
+            os.environ['UPLOADS_CLOSED'] = '1'
 
 
 if __name__ == '__main__':
