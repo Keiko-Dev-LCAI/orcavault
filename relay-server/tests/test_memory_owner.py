@@ -14,6 +14,7 @@ _TMP = tempfile.mkdtemp(prefix='app3-relay-')
 _V3 = Account.create().address
 os.environ['V3_CONTRACT_ADDRESS'] = _V3
 os.environ['RELAY_PRIVATE_KEY'] = ''
+os.environ['UPLOADS_CLOSED'] = '0'
 os.environ['ORCAVAULT_AGENT_PRIVATE_KEY'] = ''
 os.environ['GITHUB_TOKEN'] = ''
 for _name in (
