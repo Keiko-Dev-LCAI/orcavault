@@ -107,22 +107,64 @@ def _approved_table():
     return table
 
 
-def vault_number_is_blocked(value):
-    """True when the value is one of the archive numbers that stay closed."""
-    text = str(value).strip()
-    parts = [text] if text else []
-    parts.extend(part for part in re.split(r'\D+', text) if part)
-    for part in parts:
+class _ListUnreadable(Exception):
+    """A saved list is on disk, or was asked for, and could not be read."""
+
+
+_LIST_UNREADABLE = 'This list cannot be read right now.'
+
+
+def _raw_blocked(value):
+    """True when the text already contains a full closed archive number."""
+    for part in re.split(r'\D+', str(value).strip()):
+        if not part:
+            continue
         try:
             if int(part) in _VAULT_NEVER:
                 return True
-        except (TypeError, ValueError):
+        except ValueError:
             continue
     return False
 
 
+def orcavault_item_number(value):
+    """One archive number for a full id, v2-3, v3-1, or the item half of a pair."""
+    text = str(value).strip()
+    parts = [part for part in re.split(r'\D+', text) if part]
+    for part in parts:
+        try:
+            number = int(part)
+        except ValueError:
+            continue
+        if number in _VAULT_NEVER:
+            return number
+    match = re.fullmatch(r'v([23])-(\d+)', text, flags=re.IGNORECASE)
+    if match:
+        version = int(match.group(1))
+        item = int(match.group(2))
+        base = 200000 if version == 2 else 300000
+        if item >= base:
+            return item
+        return base + item
+    if not parts:
+        return None
+    try:
+        return int(parts[-1])
+    except ValueError:
+        return None
+
+
+def vault_number_is_blocked(value):
+    """True when the value is one of the archive numbers that stay closed."""
+    number = orcavault_item_number(value)
+    return number in _VAULT_NEVER
+
+
 def may_hand_out(kind, key):
-    if vault_number_is_blocked(key):
+    if str(kind) == 'orcavault':
+        if vault_number_is_blocked(key):
+            return False
+    elif _raw_blocked(key):
         return False
     table = _approved_table()
     if not isinstance(table, dict):
@@ -147,7 +189,7 @@ def _filter_map(kind, raw):
     allowed = _allowed(kind)
     return {
         str(key): value for key, value in raw.items()
-        if str(key) in allowed and not vault_number_is_blocked(key)
+        if str(key) in allowed and not _raw_blocked(key)
     }
 
 
@@ -155,8 +197,50 @@ def _filter_ids(kind, values):
     allowed = _allowed(kind)
     return [
         value for value in values
-        if str(value) in allowed and not vault_number_is_blocked(value)
+        if str(value) in allowed and not _raw_blocked(value)
     ]
+
+
+def _saved_id_list(path):
+    """Ids in a saved list. A missing file is empty. A file that cannot be read raises."""
+    if not path or not os.path.isfile(path):
+        return []
+    try:
+        with open(path, 'r', encoding='utf-8') as handle:
+            data = json.load(handle)
+    except Exception as exc:
+        raise _ListUnreadable() from exc
+    if not isinstance(data, list):
+        raise _ListUnreadable()
+    return [str(item) for item in data]
+
+
+def _remote_id_list(reader):
+    """No token means there is no remote list. A failed read is not an empty list."""
+    if not GITHUB_TOKEN:
+        return []
+    data = reader()
+    if not isinstance(data, list):
+        raise _ListUnreadable()
+    return [str(item) for item in data]
+
+
+def _id_list(values):
+    return sorted(set(str(item) for item in values))
+
+
+def _with_closed_archives(values):
+    """Saved ids, plus every closed archive number, however the saved row was written."""
+    found = [str(item) for item in values]
+    for item in list(found):
+        if vault_number_is_blocked(item):
+            number = orcavault_item_number(item)
+            if number is not None:
+                found.append(str(number))
+    for number in _VAULT_NEVER:
+        canonical = orcavault_item_number(number)
+        found.append(str(canonical if canonical is not None else number))
+    return found
 
 
 @app.before_request
@@ -4194,9 +4278,16 @@ def lighttube_get_hidden():
     """
     Public endpoint — returns list of hidden video IDs for LightTube feed filtering.
     No auth required: the list itself isn't sensitive.
+    The saved list is returned whole. Item numbers here are not the film.
     """
-    hidden = load_hidden_videos()
-    return jsonify({'hidden': _filter_ids('lighttube', hidden)})
+    try:
+        hidden = _saved_id_list(LIGHTTUBE_HIDDEN_FILE)
+        hidden.extend(_remote_id_list(
+            lambda: _github_read_json('moderation/permanent_hidden.json')))
+        hidden.extend(LIGHTTUBE_HIDDEN_SEED)
+    except _ListUnreadable:
+        return _LIST_UNREADABLE, 503
+    return jsonify({'hidden': _id_list(hidden)})
 
 @app.route('/api/lighttube/hide', methods=['POST'])
 def lighttube_hide():
@@ -4525,26 +4616,32 @@ def lighttube_set_override():
 
 @app.route('/api/orcavault/hidden', methods=['GET'])
 def orcavault_get_hidden():
-    """Public endpoint — returns hidden IDs, permanently removed IDs, banned wallets, and visibility overrides."""
-    if not _allowed('orcavault'):
-        return jsonify({
-            'hidden': [],
-            'perm_removed': [],
-            'banned_wallets': [],
-            'visibility_overrides': {},
-            'hidden_vaults': [],
-        })
-    hidden = load_orcavault_hidden()
-    perm   = get_ov_permanent_hidden()
-    banned = get_ov_banned_wallets()
-    vis    = load_orcavault_visibility()
-    hidden_vaults = load_orcavault_hidden_vaults()
+    """Public endpoint — returns hidden IDs, permanently removed IDs, banned wallets, and visibility overrides.
+
+    Hidden ids are not content. The saved lists stay whole, and the closed archive
+    numbers are always included, whatever the files hold. A file that exists and
+    cannot be read answers 503 instead of an empty list.
+    """
+    try:
+        hidden = _with_closed_archives(
+            _saved_id_list(ORCAVAULT_HIDDEN_FILE) + list(ORCAVAULT_HIDDEN_SEED))
+        perm = _with_closed_archives(_remote_id_list(
+            lambda: _github_read_json_repo(
+                ORCAVAULT_GITHUB_REPO, ORCAVAULT_GITHUB_BRANCH,
+                'moderation/perm_removed.json')))
+        hidden_vaults = _saved_id_list(ORCAVAULT_HIDDEN_VAULTS_FILE)
+    except _ListUnreadable:
+        return _LIST_UNREADABLE, 503
+    if GITHUB_TOKEN:
+        banned = list(get_ov_banned_wallets())
+    else:
+        banned = []
     return jsonify({
-        'hidden': _filter_ids('orcavault', hidden),
-        'perm_removed': _filter_ids('orcavault', perm),
-        'banned_wallets': list(banned),
-        'visibility_overrides': _filter_map('orcavault', vis),
-        'hidden_vaults': _filter_ids('orcavault', hidden_vaults),
+        'hidden': _id_list(hidden),
+        'perm_removed': _id_list(perm),
+        'banned_wallets': banned,
+        'visibility_overrides': _filter_map('orcavault', load_orcavault_visibility()),
+        'hidden_vaults': _id_list(hidden_vaults),
     })
 
 
@@ -5719,12 +5816,17 @@ def lighttunes_record_view():
 
 @app.route('/api/lighttunes/hidden', methods=['GET'])
 def lighttunes_get_hidden():
-    hidden = []
-    for value in load_lt_hidden():
-        song = _lt_view_key(value)
-        if song and may_hand_out('lighttunes', song) and song not in hidden:
-            hidden.append(song)
-    return jsonify({'hidden': hidden})
+    """The saved song list, whole. A file that cannot be read is not an empty list."""
+    try:
+        hidden = _saved_id_list(LIGHTTUNES_HIDDEN_FILE)
+        hidden.extend(_remote_id_list(
+            lambda: _github_read_json_repo(
+                LIGHTTUNES_GITHUB_REPO, LIGHTTUNES_GITHUB_BRANCH,
+                'moderation/permanent_hidden.json')))
+        hidden.extend(LIGHTTUNES_HIDDEN_SEED)
+    except _ListUnreadable:
+        return _LIST_UNREADABLE, 503
+    return jsonify({'hidden': _id_list(hidden)})
 
 @app.route('/api/lighttunes/hide', methods=['POST'])
 def lighttunes_hide():
